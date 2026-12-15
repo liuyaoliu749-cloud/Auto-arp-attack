@@ -1,7 +1,11 @@
 import base64
+import contextlib
+import io
+import ipaddress
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -65,6 +69,76 @@ class TestAttackSelection(unittest.TestCase):
         self.assertIn(5555, s.ATTACK_HANDLERS)
 
 
+class TestScanScope(unittest.TestCase):
+    def test_socket_import_present(self):
+        # 回归：默认 SendARP/端口指纹/抓包路径都依赖 socket，源码必须导入该模块
+        self.assertTrue(hasattr(s, "socket"))
+        self.assertTrue(hasattr(s.socket, "socket"))
+
+    def test_onlink_coverage(self):
+        target = ipaddress.ip_network("10.0.0.0/24")
+        inside, total, ratio = s._onlink_coverage(target, [target])
+        self.assertEqual((inside, total), (256, 256))
+        self.assertEqual(ratio, 1.0)
+
+        inside, total, ratio = s._onlink_coverage(
+            target, [ipaddress.ip_network("10.0.0.0/25"), ipaddress.ip_network("10.0.0.0/25")])
+        self.assertEqual((inside, total), (128, 256))
+        self.assertAlmostEqual(ratio, 0.5)
+
+        inside, total, ratio = s._onlink_coverage(
+            ipaddress.ip_network("10.0.0.0/23"), [ipaddress.ip_network("10.0.0.0/24")])
+        self.assertEqual((inside, total), (256, 512))
+        self.assertAlmostEqual(ratio, 0.5)
+
+        inside, total, ratio = s._onlink_coverage(
+            target, [ipaddress.ip_network("192.168.1.0/24")])
+        self.assertEqual(inside, 0)
+        self.assertEqual(ratio, 0.0)
+
+    def test_scan_confirmation_yes_flag(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(s.confirm_scan_scope({"yes": True}, ["test:10.0.0.0/24"], 254))
+        self.assertIn("--yes", buf.getvalue())
+
+    def test_scan_confirmation_noninteractive_requires_yes(self):
+        buf = io.StringIO()
+        with patch.object(s.sys.stdin, "isatty", return_value=False), \
+                contextlib.redirect_stdout(buf):
+            self.assertFalse(s.confirm_scan_scope({}, ["test:10.0.0.0/24"], 254))
+        self.assertIn("--yes", buf.getvalue())
+
+    def test_scan_confirmation_interactive_accept(self):
+        with patch.object(s.sys.stdin, "isatty", return_value=True), \
+                patch("builtins.input", return_value="yes"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(s.confirm_scan_scope({}, ["test:10.0.0.0/24"], 254))
+
+    def test_scan_confirmation_interactive_cancel(self):
+        with patch.object(s.sys.stdin, "isatty", return_value=True), \
+                patch("builtins.input", return_value="no"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(s.confirm_scan_scope({}, ["test:10.0.0.0/24"], 254))
+
+    def test_manual_offlink_subnet_is_blocked_by_default(self):
+        fake = s.IfInfo("Ethernet adapter Test", "test NIC", "10.0.0.1", "255.255.255.0",
+                        ipaddress.ip_network("10.0.0.0/24"), "10.0.0.254",
+                        "AA:BB:CC:DD:EE:FF", False)
+        base_cfg = {
+            "subnet": "10.0.1.0/24", "include_virtual": False, "max_hosts": 1024,
+            "exclude": "", "exclude_self": True,
+        }
+        with patch.object(s, "list_local_interfaces", return_value=[fake]), \
+                patch.object(s, "local_ipv4_set", return_value=set()):
+            with contextlib.redirect_stdout(io.StringIO()):
+                targets, _, _ = s.resolve_targets({**base_cfg, "allow_offlink": False})
+            self.assertEqual(targets, [])
+            with contextlib.redirect_stdout(io.StringIO()):
+                targets, _, _ = s.resolve_targets({**base_cfg, "allow_offlink": True})
+            self.assertEqual(len(targets), 254)
+
+
 class TestNmapParsing(unittest.TestCase):
     def test_nmap_positive(self):
         self.assertTrue(s._nmap_positive("| smb-vuln-ms17-010:\n|   VULNERABLE"))
@@ -121,6 +195,18 @@ class TestCli(unittest.TestCase):
         self.assertTrue(cfg["wireshark"])
         self.assertIsNone(cfg["wireshark_gui"])
         self.assertEqual(cfg["wireshark_interface"], "")
+        self.assertFalse(cfg["yes"])
+        self.assertFalse(cfg["allow_offlink"])
+        self.assertEqual(cfg["fp_host_workers"], s.CONFIG["fp_host_workers"])
+        self.assertEqual(cfg["fp_port_workers"], s.CONFIG["fp_port_workers"])
+
+    def test_parse_args_scope_and_concurrency_flags(self):
+        cfg = s.parse_args(["--yes", "--allow-offlink",
+                            "--fp-host-workers", "3", "--fp-port-workers", "2"])
+        self.assertTrue(cfg["yes"])
+        self.assertTrue(cfg["allow_offlink"])
+        self.assertEqual(cfg["fp_host_workers"], 3)
+        self.assertEqual(cfg["fp_port_workers"], 2)
 
 
 if __name__ == "__main__":

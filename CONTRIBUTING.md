@@ -1,6 +1,6 @@
 # 参与贡献
 
-感谢查看和改进 `saomiao`。仓库公开，任何人可以通过 Fork、Issue 和 Pull Request 参与；直接写入主分支需要维护者授予协作者权限。
+感谢查看和改进 **Auto arp attack**（主程序文件名 `saomiao.py`）。仓库公开，任何人可以通过 Fork、Issue 和 Pull Request 参与；直接写入主分支需要维护者授予协作者权限。
 
 ## 开始之前
 
@@ -13,8 +13,8 @@
 ## 开发环境
 
 ```powershell
-git clone https://github.com/liuyaoliu749-cloud/saomiao.git
-cd saomiao
+git clone https://github.com/liuyaoliu749-cloud/Auto-arp-attack.git
+cd Auto-arp-attack
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
@@ -82,6 +82,14 @@ python saomiao.py --help
 python saomiao.py --show-ifaces
 ```
 
+在本地测试扫描流程时，确认目标范围后使用 `--yes` 跳过交互确认，例如：
+
+```powershell
+python saomiao.py --yes -s 192.168.1.0/24 -r 1 --no-fingerprint
+```
+
+如果测试跨三层网段解析逻辑，明确使用 `--allow-offlink` 并说明该网段为何需要跨三层尝试；不要修改默认的 on-link 保护逻辑来绕过校验。
+
 自动攻击相关改动应说明：
 
 - 修改了哪些端口或处理器；
@@ -98,6 +106,8 @@ python saomiao.py --show-ifaces
 - 抓包进程必须保证在异常或中断时停止，并保留已经写出的 pcapng 数据。
 - 新增攻击处理器需要同时在 `ATTACK_PORTS`、`ATTACK_HANDLERS` 和 README 的服务表中登记。
 - 新增命令行参数需要同步更新 README 和 `parse_args()`。
+- 修改扫描范围逻辑时保留 on-link 校验、`--allow-offlink` 显式放行和扫描前确认；新增 TCP 探测时保持可配置的并发上限。
+- 不要把 `import socket` 等基础依赖移动到条件分支中；端口指纹、SendARP、抓包和多个内置攻击处理器都依赖它。
 - 不要在导入模块时执行网络扫描、子进程或文件写入。
 
 ## 文档改动

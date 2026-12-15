@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$RepoName = "saomiao",
-    [string]$Description = "Windows-first intranet IP-MAC scanner, device fingerprinting and automated attack validation with Wireshark-assisted packet capture",
+    [string]$RepoName = "Auto-arp-attack",
+    [string]$Description = "Auto arp attack - Windows-first intranet IP-MAC scanner, device fingerprinting and automated attack validation with Wireshark-assisted packet capture",
     [ValidateSet("public", "private")]
     [string]$Visibility = "public",
     [string]$GitUserName = "",
@@ -95,7 +95,7 @@ if ($LASTEXITCODE -ne 0) {
 git rev-parse --verify HEAD *> $null
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[*] Creating the initial commit..." -ForegroundColor Cyan
-    git commit -m "Initial commit: saomiao intranet scanner and auto attack toolkit"
+    git commit -m "Initial commit: Auto arp attack intranet scanner and auto attack toolkit"
     if ($LASTEXITCODE -ne 0) {
         Fail "Initial commit failed."
     }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""saomiao 运行环境自检。
+"""Auto arp attack 运行环境自检。
 
 检查 Python 版本、Python 依赖、Nmap、Wireshark/tshark/capinfos、Npcap、
 管理员权限和 OUI 数据库。只做本机检查，不发起网络请求。
@@ -77,7 +77,7 @@ def record(bucket: list, status: str, name: str, detail: str):
 
 def main() -> int:
     print("=" * 72)
-    print("saomiao 环境自检")
+    print("Auto arp attack 环境自检")
     print("=" * 72)
     print(f"操作系统 : {platform.platform()}")
     print(f"Python   : {sys.version.split()[0]} ({sys.executable})")

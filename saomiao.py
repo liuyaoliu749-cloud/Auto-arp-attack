@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 r"""
-内网 IP-MAC 扫描 + 品牌/设备类型识别 + ARP 异常初筛（Windows 优先）
+Auto arp attack — 内网 IP-MAC 扫描、设备识别、自动攻击验证与 Wireshark 辅助（Windows 优先）
 
 输出表格直接给出：品牌（中文）、设备类型（手机/电脑/网络设备/打印机/摄像头…）、
 厂商原始名称（IEEE OUI）、MAC、在线轮次、风险标记。
+
+扫描边界
+ 1. 本机能连接网络，不代表脚本能扫描该网络，也不代表已获得扫描许可。
+ 2. auto 模式默认只根据本机物理网卡的 IPv4 地址和掩码推算本地广播域网段，
+    不会发现互联网上的任意网络。
+ 3. 手动 -s 指定网段时，默认要求网段完整落在本机二层广播域内；跨三层网段
+    需要显式加 --allow-offlink，且实际响应仍取决于路由、防火墙和网络策略。
+ 4. ARP 只适用于本机二层网络；跨路由目标通常只能看到网关或代理的应答。
+ 5. 交互终端会在扫描前要求输入 yes 确认已获授权；自动化执行使用 --yes。
 
 关键特性
  1. 扫描引擎：Windows 原生 SendARP（iphlpapi），免 nmap、免管理员、免 Npcap。
@@ -16,11 +25,13 @@ r"""
  4. 多轮采集做 ARP 欺骗初筛：MAC 变更、同 MAC 多 IP、间歇在线。
  5. Excel 四张表：扫描汇总 / 品牌统计 / MAC明细 / 异常清单（+扫描参数）。
 
-用法
-  python saomiao.py                                  # 默认 CONFIG（10.130.0.0/16，3 轮）
-  python saomiao.py -s 10.130.128.0/17 -r 1 -w 1024   # 单轮快速盘点
+用法（交互终端扫描前输入 yes 确认；--yes 跳过交互确认）
+  python saomiao.py                                    # 默认 CONFIG，3 轮
+  python saomiao.py --yes -s 10.130.128.0/17 -r 1 -w 1024   # 单轮快速盘点
+  python saomiao.py --yes --attack all                 # 扫描后直接攻击全部候选
+  python saomiao.py --yes -s 10.0.1.0/24 --allow-offlink     # 显式允许跨三层尝试
   python saomiao.py --update-oui                       # 联网更新 IEEE OUI 库到脚本目录
-  python saomiao.py -o D:\ipmac.xlsx -x 10.130.129.133
+  python saomiao.py --yes -o D:\ipmac.xlsx -x 10.130.129.133
 """
 
 from __future__ import annotations
@@ -76,8 +87,12 @@ CONFIG = {
     "retries": 1,                  # 每轮 ARP 补测遍数；无线环境丢包多可设 2~3
     "nmap_args": "-sn -PR -T4 --max-retries 1",
     "oui_file": "",                # 指定 OUI 库文件，留空自动探测
+    "allow_offlink": False,        # 手动 -s 网段未完整落在本机二层广播域时，是否允许继续
+    "confirm_scan": True,          # 扫描前确认目标范围/授权；非交互终端需要 --yes
     "fingerprint": True,           # 对在线主机做端口指纹，细化手机/电脑
     "fp_timeout": 0.6,
+    "fp_host_workers": 8,          # 端口指纹：同时处理的主机数（限制 TCP 并发）
+    "fp_port_workers": 4,          # 端口指纹：每台主机同时探测的端口数
     # ── 扫描完成后的自动攻击 ───────────────────────────────────────────
     "attack_targets": None,        # None=扫描后交互选择编号；"all"=全部；"1,3-5"=指定编号；"0"=跳过
     "attack_users": ["root", "admin", "administrator", "user", "sa", "postgres"],
@@ -91,6 +106,7 @@ CONFIG = {
 }
 # ==================================================================
 
+TOOL_NAME = "Auto arp attack"
 IS_WINDOWS = os.name == "nt"
 UNKNOWN = "无MAC"
 NO_VENDOR = "未知（未收录）"
@@ -571,14 +587,21 @@ def detect_all_port_answer(ip: str, timeout: float = 0.6) -> bool:
     return hits >= len(FAKE_OPEN_PORTS) - 1
 
 
-def fingerprint_ports(ip: str, timeout: float = 0.6) -> set[int]:
+def fingerprint_ports(ip: str, timeout: float = 0.6, port_workers: int = 4) -> set[int]:
+    """对单台主机探测 FP_PORTS。
+
+    port_workers 限制单台主机同时发起的 TCP 连接数；外层还会限制主机并发数，
+    避免在大网段里瞬间产生过多连接。需要更快时可以同时提高两个并发参数。
+    """
     open_ports: set[int] = set()
+    probe_ports = list(FP_PORTS)
 
     def probe(p: int):
         return p if _tcp_open(ip, p, timeout) else None
 
-    with ThreadPoolExecutor(max_workers=len(FP_PORTS)) as ex:
-        for r in ex.map(probe, FP_PORTS):
+    workers = min(max(1, int(port_workers)), len(probe_ports) or 1)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for r in ex.map(probe, probe_ports):
             if r:
                 open_ports.add(r)
     return open_ports
@@ -691,40 +714,65 @@ def list_local_interfaces(include_virtual: bool = False) -> list["IfInfo"]:
     return out
 
 
-def check_onlink(subnet: str) -> list[ipaddress.IPv4Network]:
-    """手动指定网段时校验：有多少地址落在本机广播域内"""
-    ifaces = list_local_interfaces(include_virtual=True)
+def _onlink_coverage(target: ipaddress.IPv4Network,
+                     nets: list[ipaddress.IPv4Network]) -> tuple[int, int, float]:
+    """计算 target 中有多少地址落在本机 on-link 网段内。
+
+    多个本机接口网段可能重叠；先合并区间再计数，避免重复计算覆盖比例。
+    返回 (inside, total, ratio)。
+    """
+    lo, hi = int(target.network_address), int(target.broadcast_address)
+    intervals: list[tuple[int, int]] = []
+    for net in nets:
+        a = max(lo, int(net.network_address))
+        b = min(hi, int(net.broadcast_address))
+        if a <= b:
+            intervals.append((a, b))
+    intervals.sort()
+    merged: list[list[int]] = []
+    for a, b in intervals:
+        if merged and a <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    inside = sum(b - a + 1 for a, b in merged)
+    total = hi - lo + 1
+    return inside, total, (inside / total if total else 0.0)
+
+
+def check_onlink(subnet: str, include_virtual: bool = False) -> tuple[list[ipaddress.IPv4Network], float]:
+    """手动指定网段时校验：有多少地址落在本机二层广播域内。
+
+    返回 (本机接口网段列表, 覆盖率)。覆盖率小于 1 表示存在跨三层地址；
+    ARP 本身只适用于本机二层网络，跨三层结果还取决于路由、防火墙和网络策略。
+    """
+    ifaces = list_local_interfaces(include_virtual=include_virtual)
     nets = [i.net for i in ifaces]
     try:
         target = ipaddress.ip_network(subnet, strict=False)
     except ValueError:
-        return nets
+        return nets, 0.0
     if not nets:
-        return nets
+        print("[!] 未识别到本机 IPv4 on-link 网段，无法校验 ARP 扫描范围")
+        return nets, 0.0
     print("本机 on-link 网段：" + "、".join(str(n) for n in nets))
-    related = [n for n in nets if n.overlaps(target)]
-    lo, hi = int(target.network_address), int(target.broadcast_address)
-    inside = 0
-    for n in related:
-        a, b = int(n.network_address), int(n.broadcast_address)
-        if min(hi, b) >= max(lo, a):
-            inside += min(hi, b) - max(lo, a) + 1
-    total = hi - lo + 1
-    ratio = inside / total
+    inside, total, ratio = _onlink_coverage(target, nets)
     if inside == 0:
-        print("[!] 目标网段与本机广播域完全不相交，ARP 必然全部失败，请改网段或去掉 -s 用自动模式")
+        print("[!] 目标网段与本机二层广播域完全不相交；ARP 通常只能收到网关/代理应答，扫描结果不可信")
     elif ratio < 0.999:
-        print(f"[!] 只有 {inside}/{total}（{ratio:.1%}）的地址在本机广播域内，其余跨三层只能拿到网关 MAC")
+        print(f"[!] 只有 {inside}/{total}（{ratio:.1%}）的地址在本机广播域内；")
+        print("    其余地址跨三层，ARP 响应取决于路由、防火墙和网络策略，通常只能看到网关 MAC")
     else:
-        print(f"范围校验：{total} 个地址全部在本机广播域内，ARP 全覆盖 OK")
-    return nets
+        print(f"范围校验：{total} 个地址全部在本机广播域内，ARP 二层覆盖 OK")
+    return nets, ratio
 
 
 def resolve_targets(cfg) -> tuple[list[str], dict[str, str], list[str]]:
     """确定要扫描的地址列表。
 
-    返回 (targets, ip->来源标签, 网段说明列表)
-    auto 模式：把本机每张物理网卡的广播域网段全部纳入，换任何网络都免配置。
+    返回 (targets, ip->来源标签, 网段说明列表)。
+    auto 模式默认把本机可用物理网卡的广播域网段纳入，不发现互联网上的任意网络。
+    手动 CIDR 默认必须完整落在本机二层广播域内；跨三层网段需要显式 allow_offlink。
     """
     subnet_cfg = str(cfg.get("subnet") or "auto").strip()
     include_virtual = bool(cfg.get("include_virtual"))
@@ -754,7 +802,13 @@ def resolve_targets(cfg) -> tuple[list[str], dict[str, str], list[str]]:
         except ValueError:
             print(f"[!] 网段写法无效：{subnet_cfg}，改用自动识别")
             return resolve_targets({**cfg, "subnet": "auto"})
-        check_onlink(str(net))
+        _, coverage = check_onlink(str(net), include_virtual=include_virtual)
+        if coverage < 0.999 and not bool(cfg.get("allow_offlink")):
+            print("[!] 手动指定网段未完整落在本机二层广播域内，已停止。")
+            print("    如确认需要跨三层尝试，请显式添加 --allow-offlink；结果可能只包含网关/代理 ARP。")
+            return [], {}, []
+        if coverage < 0.999:
+            print("[i] 已通过 --allow-offlink 允许继续；跨三层响应取决于路由、防火墙和网络策略")
         nets = [net]
         net_label[net] = f"手动指定({net})"
 
@@ -2365,11 +2419,48 @@ def write_attack_report(results: list[dict], selected: list[dict], base_output: 
     raise RuntimeError(f"攻击报告保存失败：{last_err}")
 
 
+def confirm_scan_scope(cfg: dict, net_descs: list[str], target_count: int) -> bool:
+    """扫描前明确边界并确认授权；自动化执行需要显式 --yes。"""
+    print("-" * 84)
+    print(f"{TOOL_NAME} 扫描边界提醒")
+    print("  * 本机能连接网络，不代表脚本能扫描该网络，也不代表已获得扫描许可。")
+    print("  * auto 默认只从本机物理网卡推算本地广播域，不会发现互联网上的任意网络。")
+    print("  * ARP 只适用于本机二层网络；跨路由目标取决于路由、防火墙和网络策略。")
+    print("  * 端口指纹会对在线主机连接多个 TCP 端口，请确认目标范围和并发设置。")
+    print(f"  本次扫描：{'；'.join(net_descs) if net_descs else '未识别到网段'}")
+    print(f"  地址数量：{target_count}")
+    print("-" * 84)
+
+    if cfg.get("yes"):
+        print("[i] 已通过 --yes 确认扫描授权，跳过交互确认。")
+        return True
+    if not cfg.get("confirm_scan", CONFIG.get("confirm_scan", True)):
+        print("[i] confirm_scan=False，跳过交互确认。")
+        return True
+
+    is_tty = bool(getattr(sys.stdin, "isatty", lambda: False)())
+    if not is_tty:
+        print("[!] 当前为非交互终端，且未提供 --yes。")
+        print("    为避免在未确认授权的情况下执行扫描，已停止。")
+        print("    确认已获得扫描授权后，请在命令中加入 --yes 重新运行。")
+        return False
+    try:
+        answer = input("确认已获得上述目标的扫描授权？输入 yes 继续，其他输入取消: ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    if answer.strip().lower() in ("yes", "y"):
+        return True
+    print("已取消扫描。")
+    return False
+
+
 # ------------------------------------------------------------------
 # 主流程
 # ------------------------------------------------------------------
 def run(cfg) -> int:
     t_start = time.time()
+    print(f"{TOOL_NAME} — IPv4 内网 ARP 扫描与安全验证")
     rounds = max(1, int(cfg["rounds"]))
     workers, engine = max(1, int(cfg["workers"])), cfg["engine"]
 
@@ -2393,6 +2484,11 @@ def run(cfg) -> int:
                 engine = "sendarp" if IS_WINDOWS else "arp"
 
     targets, ip_site, net_descs = resolve_targets(cfg)
+    if not targets:
+        print("[!] 没有可扫描的地址，退出")
+        return 1
+    if not confirm_scan_scope(cfg, net_descs, len(targets)):
+        return 1
     # 小网络自动缩短轮次间隔，避免等太久
     interval = float(cfg["interval"])
     if len(targets) <= 1024:
@@ -2404,10 +2500,6 @@ def run(cfg) -> int:
           f"轮相隔 : {interval:.0f}s   端口指纹 : {'开' if cfg['fingerprint'] else '关'}")
     print(f"开始时间 : {datetime.now():%Y-%m-%d %H:%M:%S}")
     print("=" * 84)
-
-    if not targets:
-        print("[!] 没有可扫描的地址，退出")
-        return 1
 
     history: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
     target_set = set(targets)
@@ -2448,14 +2540,18 @@ def run(cfg) -> int:
     ports_map: dict[str, set[int]] = {}
     all_port_ips: set[str] = set()
     if cfg["fingerprint"] and history:
-        print(f"\n正在对 {len(history)} 台在线主机做端口指纹（分辨手机/电脑）…")
+        fp_host_workers = max(1, int(cfg.get("fp_host_workers", CONFIG["fp_host_workers"])))
+        fp_port_workers = max(1, int(cfg.get("fp_port_workers", CONFIG["fp_port_workers"])))
+        print(f"\n正在对 {len(history)} 台在线主机做端口指纹（主机并发 {fp_host_workers}，"
+              f"每主机端口并发 {fp_port_workers}）…")
         t0 = time.time()
         ips = list(history)
 
         def fp_one(ip):
-            return ip, fingerprint_ports(ip, cfg["fp_timeout"]), detect_all_port_answer(ip, cfg["fp_timeout"])
+            return ip, fingerprint_ports(ip, cfg["fp_timeout"], fp_port_workers), \
+                detect_all_port_answer(ip, cfg["fp_timeout"])
 
-        with ThreadPoolExecutor(max_workers=min(32, max(1, len(ips)))) as ex:
+        with ThreadPoolExecutor(max_workers=min(fp_host_workers, max(1, len(ips)))) as ex:
             for ip, pts, fake in ex.map(fp_one, ips):
                 if fake:
                     all_port_ips.add(ip)
@@ -2512,10 +2608,12 @@ def _ping_sweep(targets: list[str], workers: int):
 # ------------------------------------------------------------------
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
-        description="内网 IP-MAC 扫描 + 品牌识别 + ARP 异常初筛（默认自动识别当前网络）",
+        description=f"{TOOL_NAME} — IPv4 内网扫描、设备识别、自动攻击验证与 Wireshark 抓包辅助",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("-s", "--subnet", default=CONFIG["subnet"],
-                   help="目标网段 CIDR；auto = 自动识别本机所有网卡的广播域")
+                   help="目标网段 CIDR；auto = 只取本机物理网卡广播域；手动跨三层网段需要 --allow-offlink")
+    p.add_argument("--allow-offlink", action="store_true",
+                   help="显式允许扫描未完整落在本机二层广播域的手动网段（ARP 结果可能只包含网关/代理）")
     p.add_argument("-r", "--rounds", type=int, default=CONFIG["rounds"], help="扫描轮次")
     p.add_argument("-w", "--workers", type=int, default=CONFIG["workers"], help="并发线程数")
     p.add_argument("-i", "--interval", type=float, default=CONFIG["interval"], help="轮次间隔秒")
@@ -2530,6 +2628,12 @@ def parse_args(argv=None):
     p.add_argument("--max-hosts", type=int, default=CONFIG["max_hosts"], help="地址上限，防误填大网段")
     p.add_argument("--retries", type=int, default=CONFIG["retries"],
                    help="每轮 ARP 补测遍数（无线丢包多时设 2~3 能抓到时隐时现的设备）")
+    p.add_argument("--fp-host-workers", type=int, default=CONFIG["fp_host_workers"],
+                   help="端口指纹阶段同时处理的主机数，用于限制 TCP 并发")
+    p.add_argument("--fp-port-workers", type=int, default=CONFIG["fp_port_workers"],
+                   help="端口指纹阶段每台主机同时探测的端口数")
+    p.add_argument("--yes", action="store_true",
+                   help="确认已获得目标网络扫描授权，跳过扫描前的交互确认")
     p.add_argument("--show-ifaces", action="store_true", help="只打印本机接口与自动识别的网段后退出")
     p.add_argument("--nmap-args", default=CONFIG["nmap_args"])
     p.add_argument("--attack", dest="attack_targets", default=None,
@@ -2590,8 +2694,13 @@ def parse_args(argv=None):
         "exclude": args.exclude, "exclude_self": not args.keep_self,
         "nmap_args": args.nmap_args, "oui_file": args.oui_file,
         "fingerprint": not args.no_fingerprint, "fp_timeout": CONFIG["fp_timeout"],
+        "fp_host_workers": max(1, args.fp_host_workers),
+        "fp_port_workers": max(1, args.fp_port_workers),
         "include_virtual": args.include_virtual, "max_hosts": args.max_hosts,
         "retries": max(1, args.retries),
+        "allow_offlink": args.allow_offlink,
+        "confirm_scan": CONFIG["confirm_scan"],
+        "yes": args.yes,
         "attack_targets": args.attack_targets,
         "attack_users": attack_users, "attack_passwords": attack_passwords,
         "wireshark": not args.no_wireshark,

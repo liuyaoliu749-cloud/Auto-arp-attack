@@ -1,10 +1,12 @@
-# saomiao — 内网 IP-MAC 扫描、设备识别与自动攻击验证
+# Auto arp attack — 内网 IP-MAC 扫描、设备识别与自动攻击验证
 
-仓库地址：<https://github.com/liuyaoliu749-cloud/saomiao>
+仓库地址：<https://github.com/liuyaoliu749-cloud/Auto-arp-attack>
 
-`saomiao.py` 是一个 Windows 优先的内网资产测绘与安全验证脚本：它通过 ARP 发现同网段主机，识别厂商、品牌和设备类型，做多轮 MAC 变化初筛并生成 Excel 报告；扫描结束后可把带有已知攻击面的主机编号列出，按编号执行自动攻击验证，并用 Wireshark/tshark 抓包保存、解析攻击过程的流量证据。
+项目名称为 **Auto arp attack**，主程序文件名保持为 `saomiao.py`，兼容之前的运行命令。`saomiao.py` 是一个 Windows 优先的内网资产测绘与安全验证脚本：它通过 ARP 发现同网段主机，识别厂商、品牌和设备类型，做多轮 MAC 变化初筛并生成 Excel 报告；扫描结束后可把带有已知攻击面的主机编号列出，按编号执行自动攻击验证，并用 Wireshark/tshark 抓包保存、解析攻击过程的流量证据。
 
 仓库公开，任何人都可以查看、Fork、提交 Issue 和 Pull Request。许可证为 MIT。
+
+> 扫描边界：本机能连接网络，不代表脚本能扫描该网络，也不代表已获得扫描许可。`auto` 模式默认只根据本机物理网卡的 IPv4 地址和掩码推算本地广播域网段；手动 `-s` 网段未完整落在本机二层广播域时默认停止，跨三层探测需要显式使用 `--allow-offlink`。ARP 本身只适用于本机二层网络；跨路由目标能否响应取决于路由、防火墙和网络策略。
 
 > 项目定位：内网资产盘点 + 安全验证/研究。自动攻击部分用于验证目标是否暴露了未授权访问、默认弱口令、匿名访问或已知漏洞检测面，并不等同于完整的渗透利用框架。
 
@@ -12,6 +14,7 @@
 
 - [功能](#功能)
 - [工作流程](#工作流程)
+- [扫描范围与安全边界](#扫描范围与安全边界)
 - [环境要求](#环境要求)
 - [安装工具与官方下载地址](#安装工具与官方下载地址)
 - [获取代码与安装依赖](#获取代码与安装依赖)
@@ -33,6 +36,10 @@
 ### 扫描与识别
 
 - **自动识别扫描范围**：解析 `ipconfig /all`，将本机物理网卡的 IPv4 广播域网段自动纳入扫描，默认跳过 VMware、VirtualBox、Hyper-V、VPN 等虚拟网卡。
+- **范围校验与确认**：
+  - 手动 `-s` 指定的网段必须完整落在本机 on-link 广播域内；不完全覆盖时默认停止，`--allow-offlink` 可以显式放行。
+  - 交互终端扫描前显示边界提醒并要求输入 `yes`；`--yes` 用于确认已获授权后跳过交互确认；非交互终端需要 `--yes`。
+  - 端口指纹限制主机并发和每主机端口并发，默认 8 台主机 × 4 个端口。
 - **多引擎存活扫描**：
   - Windows 原生 `SendARP`（`iphlpapi.dll`），无需安装 Nmap 或 Npcap。
   - 系统 ARP 缓存 + ping 探测。
@@ -108,6 +115,40 @@
 └─────────────────────────────────────────────────────────────────┘
 ```
 
+## 扫描范围与安全边界
+
+### 本机联网不等于扫描范围或授权
+
+- 脚本默认 `subnet: "auto"`，默认只从本机物理网卡的 IPv4 地址和掩码推算广播域网段，不发现互联网上的任意网络。
+- “电脑能连上网络”和“脚本能扫描那个网络”是两件事；获得网络访问能力也不等于获得目标网络/设备的扫描授权。
+- 脚本中的所有主动探测都只应作用于你确认有权测试的 IPv4 范围。
+
+### 手动网段与跨三层目标
+
+- 手动 `-s` 指定网段后，`check_onlink()` 会计算有多少地址落在本机可用网卡的广播域内；`--include-virtual` 会把虚拟网卡网段也纳入校验。
+- 覆盖率小于 100% 时默认停止，并提示使用 `--allow-offlink`。这是默认行为变化：旧版本只打印提示后继续。
+- 使用 `--allow-offlink` 后仍会打印警告，但允许继续扫描。跨路由目标是否响应取决于路由、防火墙和网络策略；ARP 只适用于本机二层网络，跨三层通常只能看到网关或代理的 ARP/MAC。
+- 自动模式会跳过虚拟网卡；如需扫描虚拟网卡网段，显式加入 `--include-virtual`。
+
+### 扫描前确认
+
+- 交互终端：解析出目标列表后显示扫描边界提醒，输入 `yes` 才会开始；其他输入取消。
+- 自动化/管道/计划任务：没有交互终端时，需要显式加 `--yes` 才会执行扫描；否则停止并提示。
+- `CONFIG["confirm_scan"] = False` 可关闭该确认逻辑，仅建议在受控本地测试或明确自动化的环境使用。
+- `confirm_scan` 不是权限校验装置；它只提醒操作者确认自身权限，真正的授权来自你的测试范围和组织流程。
+
+### 端口指纹并发
+
+- 端口指纹只连接 `FP_PORTS` 中的 TCP 端口，不进行全端口扫描。
+- 默认 `fp_host_workers = 8`、`fp_port_workers = 4`，即最多约 8 台主机同时进行端口指纹、每台主机同时探测 4 个端口。
+- 可用 `--fp-host-workers` 和 `--fp-port-workers` 调整；网络敏感环境可降到 `--fp-host-workers 2 --fp-port-workers 2`。
+- 端口指纹在 ARP 扫描之后才执行，只针对发现的主机；关闭 `--no-fingerprint` 可完全跳过。
+
+### 依赖与实现检查
+
+- 当前源码顶部包含 `import socket`；默认 SendARP、TCP 端口指纹、FTP/ADB/Redis 探测和 Wireshark 抓包路径都会使用该模块。
+- `tests/test_basic.py` 中加入了 `test_socket_import_present` 回归测试，防止后续修改遗漏该导入。
+
 ## 环境要求
 
 ### 推荐/完整功能环境
@@ -122,7 +163,7 @@
 | Wireshark | 4.x/5.x | 提供 `tshark`、`capinfos`、`wireshark`；当前测试环境为 TShark 5.0.0 |
 | Npcap | Wireshark 安装时通常自带 | Wireshark/tshark 抓包所需；也可单独安装 |
 | 权限 | 建议管理员终端 | ARP 扫描通常可用普通权限；Nmap 原始套接字、Npcap 抓包建议管理员权限 |
-| 网络 | IPv4 物理网卡 | 脚本处理 IPv4；目标通常需要和本机在同一个二层广播域 |
+| 网络 | IPv4 物理网卡 | 脚本处理 IPv4；目标通常需要和本机在同一个二层广播域；跨三层目标需要 `--allow-offlink`，且结果受路由/防火墙/策略影响 |
 | 磁盘 | 建议预留 1 GB 以上 | 抓包文件默认上限 512 MB，Excel、报告和 OUI 文件另行占用空间 |
 
 ### 最小可用环境
@@ -220,11 +261,11 @@ Nmap 和 Wireshark 是自动攻击与抓包辅助功能的核心依赖。Nmap �
 
 ## 获取代码与安装依赖
 
-在仓库页面复制 Clone 地址，或使用下面的命令（把占位符替换成实际 GitHub 用户名和仓库名）：
+在仓库页面复制 Clone 地址，或使用下面的命令：
 
 ```powershell
-git clone https://github.com/liuyaoliu749-cloud/saomiao.git
-cd saomiao
+git clone https://github.com/liuyaoliu749-cloud/Auto-arp-attack.git
+cd Auto-arp-attack
 ```
 
 创建虚拟环境并安装依赖：
@@ -299,7 +340,7 @@ powershell -ExecutionPolicy Bypass -File .\publish_github.ps1
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\publish_github.ps1 `
-  -RepoName saomiao `
+  -RepoName Auto-arp-attack `
   -Visibility public `
   -GitUserName "你的GitHub昵称" `
   -GitEmail "你的GitHub邮箱"
@@ -334,18 +375,37 @@ python saomiao.py
 
 默认行为由 `CONFIG` 决定：自动识别物理网卡广播域，3 轮扫描，扫描后做端口指纹并生成 Excel。
 
+交互终端会先显示目标网段、地址数量和边界提醒，输入 `yes` 后开始扫描。非交互执行（脚本、计划任务、管道）需要显式加 `--yes`：
+
+```powershell
+python saomiao.py --yes
+```
+
 ### 3. 指定网段扫描
 
 ```powershell
-python saomiao.py -s 192.168.1.0/24 -r 1 -w 512
+python saomiao.py --yes -s 192.168.1.0/24 -r 1 -w 512
 ```
 
 常用组合：
 
 ```powershell
-python saomiao.py -s 192.168.1.0/24 -r 1 -o D:\reports\ipmac.xlsx
-python saomiao.py -x 192.168.1.1,192.168.1.0/28
-python saomiao.py --no-fingerprint
+python saomiao.py --yes -s 192.168.1.0/24 -r 1 -o D:\reports\ipmac.xlsx
+python saomiao.py --yes -x 192.168.1.1,192.168.1.0/28
+python saomiao.py --yes --no-fingerprint
+```
+
+手动指定网段默认要求完整落在本机二层广播域内。跨三层网段需要显式允许：
+
+```powershell
+python saomiao.py --yes -s 10.0.1.0/24 --allow-offlink
+```
+
+`--allow-offlink` 只表示允许继续尝试，不会改变 ARP 的二层限制；跨路由目标的结果可能只包含网关或代理应答。需要降低/提高端口指纹并发时：
+
+```powershell
+python saomiao.py --yes --fp-host-workers 2 --fp-port-workers 2
+python saomiao.py --yes --fp-host-workers 16 --fp-port-workers 8
 ```
 
 ### 4. 扫描后选择编号并自动攻击
@@ -371,17 +431,19 @@ python saomiao.py --no-fingerprint
 ### 5. 跳过交互，直接指定编号
 
 ```powershell
-python saomiao.py --attack 1
-python saomiao.py --attack 1,3-5
-python saomiao.py --attack all
+python saomiao.py --yes --attack 1
+python saomiao.py --yes --attack 1,3-5
+python saomiao.py --yes --attack all
 ```
+
+这里 `--yes` 表示确认已获得扫描授权；如果希望每次都在交互终端确认，可以去掉 `--yes`，在扫描前输入 `yes`，攻击编号仍可通过 `--attack` 指定。
 
 ### 6. 攻击时使用 Wireshark 抓包
 
 默认开启抓包。指定抓包接口：
 
 ```powershell
-python saomiao.py --attack 1 --wireshark-interface 9
+python saomiao.py --yes --attack 1 --wireshark-interface 9
 ```
 
 `9` 是 `python saomiao.py --show-ifaces` 或 `tshark -D` 返回的接口编号，也可以填写完整设备名或接口名。
@@ -389,9 +451,9 @@ python saomiao.py --attack 1 --wireshark-interface 9
 控制抓包和图形界面：
 
 ```powershell
-python saomiao.py --attack all --wireshark-gui
-python saomiao.py --attack all --no-wireshark-gui
-python saomiao.py --attack all --no-wireshark
+python saomiao.py --yes --attack all --wireshark-gui
+python saomiao.py --yes --attack all --no-wireshark-gui
+python saomiao.py --yes --attack all --no-wireshark
 ```
 
 ## 自动攻击说明
@@ -446,7 +508,7 @@ python saomiao.py --attack all --no-wireshark
 可以通过命令行覆盖：
 
 ```powershell
-python saomiao.py --attack 1 --attack-users root,admin --attack-passwords 123456,admin
+python saomiao.py --yes --attack 1 --attack-users root,admin --attack-passwords 123456,admin
 ```
 
 默认字典较小，适合快速验证默认配置，不代表完整的口令审计。
@@ -477,8 +539,12 @@ python saomiao.py --attack 1 --attack-users root,admin --attack-passwords 123456
 | `retries` | `1` | 每轮 ARP 未响应地址的补测遍数 |
 | `nmap_args` | `-sn -PR -T4 --max-retries 1` | Nmap 存活扫描参数 |
 | `oui_file` | `""` | 指定 OUI 库文件，留空自动查找 |
+| `allow_offlink` | `False` | 手动网段未完整落在本机二层广播域时是否允许继续 |
+| `confirm_scan` | `True` | 扫描前显示边界提醒并要求确认；非交互终端需要 `--yes` |
 | `fingerprint` | `True` | 是否做端口指纹 |
 | `fp_timeout` | `0.6` | 单端口连接超时（秒） |
+| `fp_host_workers` | `8` | 端口指纹阶段同时处理的主机数 |
+| `fp_port_workers` | `4` | 端口指纹阶段每台主机同时探测的端口数 |
 
 ### 攻击配置
 
@@ -510,6 +576,10 @@ python saomiao.py --attack 1 --attack-users root,admin --attack-passwords 123456
 | `--include-virtual` | 包含虚拟网卡网段 |
 | `--max-hosts` | 最大地址数 |
 | `--retries` | ARP 补测次数 |
+| `--allow-offlink` | 显式允许扫描未完整落在本机二层广播域的手动网段 |
+| `--yes` | 确认已获扫描授权，跳过交互确认；非交互终端需要该参数 |
+| `--fp-host-workers` | 端口指纹的主机并发数 |
+| `--fp-port-workers` | 每台主机的端口并发数 |
 | `--update-oui` | 更新 IEEE OUI 库后退出 |
 | `--show-ifaces` | 显示网卡和 Wireshark 接口后退出 |
 | `--attack` | 跳过交互，直接指定靶机编号或 `all` |
@@ -589,6 +659,10 @@ tshark -r .\内网_Wireshark抓包_20261216_005700.pcapng -q -z conv,tcp
 ## 注意事项与限制
 
 - **仅在已获授权的网络和设备上运行**。自动攻击包含主动端口探测、弱口令尝试、未授权访问验证和漏洞脚本调用，会在目标及网络设备中留下访问和审计记录。
+- **本机联网不等于获得扫描范围或权限**：`auto` 只推算本机物理网卡广播域；扫描前需要在交互终端输入 `yes`，自动化执行需要显式 `--yes`。`confirm_scan` 只做提醒，真正的测试授权由你确认。
+- **手动网段有 on-link 门槛**：手动 `-s` 指定的 CIDR 只要没有完整落在本机二层广播域内，默认停止；`--allow-offlink` 只是允许跨三层尝试，ARP 仍然只适用于本机二层网络，跨三层响应受路由、防火墙和网络策略影响，结果可能只包含网关/代理 MAC。
+- **端口指纹按有限并发执行**：默认只对 `FP_PORTS` 连接 TCP 端口，主机并发 8、每主机端口并发 4；`--fp-host-workers`/`--fp-port-workers` 可以调整，网络敏感时建议降低。
+- **源码依赖检查**：`import socket` 已包含并纳入回归测试；修改导入区后请运行单元测试。
 - **抓包和报告可能包含敏感数据**：HTTP Basic 凭据、FTP/Telnet 明文、业务报文、内网 IP/MAC 等都会进入 pcapng 或文本报告，提交代码或公开分享前先脱敏并删除输出文件。
 - **Windows 是主要目标平台**：Linux/macOS 只能作为实验性环境使用，`SendARP` 和部分抓包接口匹配逻辑面向 Windows。
 - **只处理 IPv4**：脚本不扫描 IPv6。
@@ -611,6 +685,19 @@ tshark -r .\内网_Wireshark抓包_20261216_005700.pcapng -q -z conv,tcp
 - 本机真实网卡未连接，自动识别落到了错误网卡；
 - 尝试 `python saomiao.py --show-ifaces` 检查物理网卡和网段；
 - 用 `-s` 指定正确 CIDR，并确认目标与网段匹配。
+
+### 手动指定网段后停止，提示未完整落在本机广播域
+
+- 默认行为是保护 on-link 边界：目标 CIDR 必须完全落在本机可用网卡的广播域内。
+- 检查 `python saomiao.py --show-ifaces` 的网段和掩码；使用与目标实际二层网段一致的 CIDR。
+- 目标确实跨三层且你确认要尝试时，加 `--allow-offlink`。即使加了这个参数，ARP 结果仍可能只包含网关或代理的 MAC。
+- 自动模式只使用物理网卡；如果目标在 VPN/虚拟网卡网段，需要显式加 `--include-virtual` 并重新确认目标范围。
+
+### 运行后立即退出，提示需要 --yes
+
+- 当前不是交互终端（例如管道、计划任务、IDE 运行器），脚本不会自动把环境当作已授权。
+- 确认目标范围后，在命令中加入 `--yes`。
+- 交互终端会显示目标列表并等待输入 `yes`。
 
 ### 没有可攻击靶机
 
@@ -657,7 +744,7 @@ Remove-Item .\内网_*.xlsx, .\内网_*.pcapng, .\内网_自动攻击报告_*.tx
 ## 项目结构
 
 ```text
-saomiao/
+Auto-arp-attack/
 ├─ saomiao.py                 # 主程序：扫描、识别、自动攻击、Wireshark 辅助
 ├─ check_env.py               # 环境自检脚本
 ├─ requirements.txt           # 必需 Python 依赖
