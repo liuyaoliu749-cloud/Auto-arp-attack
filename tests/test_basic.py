@@ -139,6 +139,70 @@ class TestScanScope(unittest.TestCase):
             self.assertEqual(len(targets), 254)
 
 
+class TestAdminPrompt(unittest.TestCase):
+    CFG = {"wireshark": True, "admin_prompt": True}
+
+    def test_admin_user_skips_prompt(self):
+        with patch.object(s, "IS_WINDOWS", True), \
+                patch.object(s, "is_windows_admin", return_value=True), \
+                patch.object(s, "_message_box") as box:
+            self.assertTrue(s.ensure_admin_for_wireshark(self.CFG))
+            box.assert_not_called()
+
+    def test_non_admin_yes_requests_relaunch(self):
+        with patch.object(s, "IS_WINDOWS", True), \
+                patch.object(s, "is_windows_admin", return_value=False), \
+                patch.object(s, "_is_interactive_console", return_value=True), \
+                patch.object(s, "_message_box", return_value=6) as box, \
+                patch.object(s, "_relaunch_as_admin", return_value=True) as relaunch, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(s.ensure_admin_for_wireshark(self.CFG))
+            box.assert_called_once()
+            self.assertIn("管理员", box.call_args.args[0])
+            self.assertIn("Npcap", box.call_args.args[0])
+            relaunch.assert_called_once()
+
+    def test_non_admin_no_continues(self):
+        with patch.object(s, "IS_WINDOWS", True), \
+                patch.object(s, "is_windows_admin", return_value=False), \
+                patch.object(s, "_is_interactive_console", return_value=True), \
+                patch.object(s, "_message_box", return_value=7), \
+                patch.object(s, "_relaunch_as_admin") as relaunch, \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertTrue(s.ensure_admin_for_wireshark(self.CFG))
+            relaunch.assert_not_called()
+            self.assertIn("继续以普通权限运行", buf.getvalue())
+
+    def test_non_admin_yes_relaunch_failure_exits(self):
+        with patch.object(s, "IS_WINDOWS", True), \
+                patch.object(s, "is_windows_admin", return_value=False), \
+                patch.object(s, "_is_interactive_console", return_value=True), \
+                patch.object(s, "_message_box", side_effect=[6, 1]) as box, \
+                patch.object(s, "_relaunch_as_admin", return_value=False), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(s.ensure_admin_for_wireshark(self.CFG))
+            self.assertEqual(box.call_count, 2)
+
+    def test_non_interactive_skips_dialog(self):
+        with patch.object(s, "IS_WINDOWS", True), \
+                patch.object(s, "is_windows_admin", return_value=False), \
+                patch.object(s, "_is_interactive_console", return_value=False), \
+                patch.object(s, "_message_box") as box, \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertTrue(s.ensure_admin_for_wireshark(self.CFG))
+            box.assert_not_called()
+            self.assertIn("非交互模式", buf.getvalue())
+
+    def test_prompt_disabled_by_flags_or_config(self):
+        for cfg in ({"wireshark": False, "admin_prompt": True},
+                    {"wireshark": True, "admin_prompt": False}):
+            with patch.object(s, "IS_WINDOWS", True), \
+                    patch.object(s, "is_windows_admin", return_value=False), \
+                    patch.object(s, "_message_box") as box:
+                self.assertTrue(s.ensure_admin_for_wireshark(cfg))
+                box.assert_not_called()
+
+
 class TestNmapParsing(unittest.TestCase):
     def test_nmap_positive(self):
         self.assertTrue(s._nmap_positive("| smb-vuln-ms17-010:\n|   VULNERABLE"))
@@ -197,6 +261,7 @@ class TestCli(unittest.TestCase):
         self.assertEqual(cfg["wireshark_interface"], "")
         self.assertFalse(cfg["yes"])
         self.assertFalse(cfg["allow_offlink"])
+        self.assertTrue(cfg["admin_prompt"])
         self.assertEqual(cfg["fp_host_workers"], s.CONFIG["fp_host_workers"])
         self.assertEqual(cfg["fp_port_workers"], s.CONFIG["fp_port_workers"])
 
@@ -207,6 +272,10 @@ class TestCli(unittest.TestCase):
         self.assertTrue(cfg["allow_offlink"])
         self.assertEqual(cfg["fp_host_workers"], 3)
         self.assertEqual(cfg["fp_port_workers"], 2)
+
+    def test_parse_args_no_admin_prompt(self):
+        cfg = s.parse_args(["--no-admin-prompt"])
+        self.assertFalse(cfg["admin_prompt"])
 
 
 if __name__ == "__main__":

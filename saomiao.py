@@ -100,6 +100,7 @@ CONFIG = {
                          "admin123", "12345678", "123456789", "1234", "111111", "P@ssw0rd"],
     # ── Wireshark / tshark 抓包辅助 ─────────────────────────────────────
     "wireshark": True,             # 攻击期间用 tshark 抓包，攻击结束后提取报文证据
+    "admin_prompt": True,          # 非管理员启动且启用抓包时弹窗询问是否以管理员身份重启
     "wireshark_gui": None,         # None=交互终端自动用 Wireshark 打开抓包；True/False 强制开关
     "wireshark_interface": "",     # 留空自动按目标网段匹配；也可填 tshark -D 的编号/设备名/接口名
     "wireshark_max_mb": 512,       # 单个抓包文件大小上限，0=不限制
@@ -1788,8 +1789,100 @@ def choose_attack_targets(candidates: list[dict], preset=None) -> list[dict]:
         return [candidates[i - 1] for i in indices]
 
 
-# ---------------------- Wireshark / tshark 抓包辅助 ----------------------
+# ---------------------- 管理员权限提示 / Wireshark 抓包辅助 ----------------------
 _TSHARK_FIELDS_CACHE: dict[str, set[str]] = {}
+
+
+def is_windows_admin() -> bool:
+    """当前进程是否具有 Windows 管理员权限。"""
+    if not IS_WINDOWS:
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _is_interactive_console() -> bool:
+    return bool(getattr(sys.stdin, "isatty", lambda: False)())
+
+
+def _message_box(text: str, title: str, flags: int) -> int:
+    """弹出原生 Windows 消息框，返回 MessageBoxW 的按钮结果。"""
+    if not IS_WINDOWS:
+        return 0
+    try:
+        return int(ctypes.windll.user32.MessageBoxW(0, text, title, flags))
+    except Exception:
+        return 0
+
+
+def _relaunch_as_admin() -> bool:
+    """通过 UAC 以管理员身份重新启动当前脚本，并保留原命令行参数。"""
+    if not IS_WINDOWS:
+        return False
+    try:
+        exe = sys.executable
+        if getattr(sys, "frozen", False):
+            params = subprocess.list2cmdline(sys.argv[1:])
+        else:
+            params = subprocess.list2cmdline([os.path.abspath(__file__)] + sys.argv[1:])
+        shell32 = ctypes.windll.shell32
+        shell32.ShellExecuteW.argtypes = [
+            ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+            ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int,
+        ]
+        shell32.ShellExecuteW.restype = ctypes.c_void_p
+        result = shell32.ShellExecuteW(None, "runas", exe, params, os.getcwd(), 1)
+        return bool(result) and int(result) > 32
+    except Exception as exc:
+        print(f"[!] 请求管理员重启失败：{exc}")
+        return False
+
+
+def ensure_admin_for_wireshark(cfg: dict) -> bool:
+    """非管理员且启用抓包时弹窗，询问是否以管理员身份重新启动。
+
+    返回 True：继续在当前进程运行。
+    返回 False：已请求管理员重启，或用户取消了启动/重启，调用方应退出。
+    """
+    if not IS_WINDOWS:
+        return True
+    if not cfg.get("wireshark", True):
+        return True
+    if not cfg.get("admin_prompt", True):
+        return True
+    if is_windows_admin():
+        return True
+
+    if not _is_interactive_console():
+        print("[!] 当前不是管理员，Wireshark 抓包可能失败；非交互模式跳过管理员弹窗。")
+        print("    建议使用管理员终端运行脚本，或确认 Npcap 已授予当前用户抓包权限。")
+        return True
+
+    # MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND
+    flags = 0x00000004 | 0x00000030 | 0x00040000 | 0x00010000
+    answer = _message_box(
+        "Wireshark 抓包需要管理员权限和 Npcap。\n\n"
+        "是否以管理员身份重新启动 Auto arp attack？\n\n"
+        "选择“是”：弹出 UAC，确认后以管理员权限重新启动脚本。\n"
+        "选择“否”：继续以普通权限运行，抓包可能启动失败，扫描仍可进行。",
+        f"{TOOL_NAME} — 需要管理员权限", flags)
+    if answer == 6:  # IDYES
+        if _relaunch_as_admin():
+            print("[i] 已请求以管理员身份重新启动，当前进程退出。")
+            return False
+        _message_box(
+            "以管理员身份启动失败或已取消 UAC。\n请手动打开管理员终端后再运行脚本。",
+            f"{TOOL_NAME} — 管理员启动失败",
+            0x00000000 | 0x00000010 | 0x00040000)
+        print("[!] 未获得管理员权限，已退出。请手动使用管理员身份运行。")
+        return False
+    if answer == 7:  # IDNO
+        print("[i] 继续以普通权限运行；Wireshark 抓包可能失败。")
+        return True
+    print("已取消管理员启动。")
+    return False
 
 
 def find_wireshark_tool(name: str) -> str | None:
@@ -2459,8 +2552,10 @@ def confirm_scan_scope(cfg: dict, net_descs: list[str], target_count: int) -> bo
 # 主流程
 # ------------------------------------------------------------------
 def run(cfg) -> int:
-    t_start = time.time()
     print(f"{TOOL_NAME} — IPv4 内网 ARP 扫描与安全验证")
+    if not ensure_admin_for_wireshark(cfg):
+        return 1
+    t_start = time.time()
     rounds = max(1, int(cfg["rounds"]))
     workers, engine = max(1, int(cfg["workers"])), cfg["engine"]
 
@@ -2644,6 +2739,8 @@ def parse_args(argv=None):
                    help="弱口令探测密码，逗号分隔；留空项表示空口令")
     p.add_argument("--no-wireshark", action="store_true",
                    help="关闭攻击期间的 Wireshark/tshark 抓包与报文辅助分析")
+    p.add_argument("--no-admin-prompt", action="store_true",
+                   help="非管理员启动时不弹出管理员重启提示（Wireshark 抓包可能失败）")
     wire_gui = p.add_mutually_exclusive_group()
     wire_gui.add_argument("--wireshark-gui", dest="wireshark_gui", action="store_true",
                           help="攻击结束后强制用 Wireshark 图形界面打开抓包文件")
@@ -2704,6 +2801,7 @@ def parse_args(argv=None):
         "attack_targets": args.attack_targets,
         "attack_users": attack_users, "attack_passwords": attack_passwords,
         "wireshark": not args.no_wireshark,
+        "admin_prompt": not args.no_admin_prompt,
         "wireshark_gui": args.wireshark_gui,
         "wireshark_interface": args.wireshark_interface,
         "wireshark_max_mb": CONFIG["wireshark_max_mb"],

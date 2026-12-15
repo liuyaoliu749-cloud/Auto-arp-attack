@@ -162,7 +162,7 @@
 | Nmap | 7.x 或更新版本 | SMB、RDP、HTTP、MongoDB 等多类攻击依赖 Nmap NSE 脚本；建议保持较新版本 |
 | Wireshark | 4.x/5.x | 提供 `tshark`、`capinfos`、`wireshark`；当前测试环境为 TShark 5.0.0 |
 | Npcap | Wireshark 安装时通常自带 | Wireshark/tshark 抓包所需；也可单独安装 |
-| 权限 | 建议管理员终端 | ARP 扫描通常可用普通权限；Nmap 原始套接字、Npcap 抓包建议管理员权限 |
+| 权限 | 建议管理员终端 | ARP 扫描通常可用普通权限；Nmap 原始套接字、Npcap 抓包建议管理员权限；普通权限启动时脚本会弹窗询问是否以管理员身份重启 |
 | 网络 | IPv4 物理网卡 | 脚本处理 IPv4；目标通常需要和本机在同一个二层广播域；跨三层目标需要 `--allow-offlink`，且结果受路由/防火墙/策略影响 |
 | 磁盘 | 建议预留 1 GB 以上 | 抓包文件默认上限 512 MB，Excel、报告和 OUI 文件另行占用空间 |
 
@@ -375,6 +375,8 @@ python saomiao.py
 
 默认行为由 `CONFIG` 决定：自动识别物理网卡广播域，3 轮扫描，扫描后做端口指纹并生成 Excel。
 
+普通权限启动时，脚本会先弹出 Windows 管理员提示：选择“是”会经 UAC 以管理员身份重启；选择“否”继续普通权限运行（扫描可进行，Wireshark 抓包可能失败）。
+
 交互终端会先显示目标网段、地址数量和边界提醒，输入 `yes` 后开始扫描。非交互执行（脚本、计划任务、管道）需要显式加 `--yes`：
 
 ```powershell
@@ -554,6 +556,7 @@ python saomiao.py --yes --attack 1 --attack-users root,admin --attack-passwords 
 | `attack_users` | 内置列表 | 弱口令探测用户名列表 |
 | `attack_passwords` | 内置列表 | 弱口令探测密码列表 |
 | `wireshark` | `True` | 攻击时是否启动 tshark 抓包 |
+| `admin_prompt` | `True` | 非管理员启动且启用抓包时，弹窗询问是否以管理员身份重启 |
 | `wireshark_gui` | `None` | `None` 交互终端自动打开；`True`/`False` 强制开关 |
 | `wireshark_interface` | `""` | 抓包接口；留空自动匹配目标所在网段 |
 | `wireshark_max_mb` | `512` | 抓包文件大小上限，0 表示不限制 |
@@ -586,6 +589,7 @@ python saomiao.py --yes --attack 1 --attack-users root,admin --attack-passwords 
 | `--attack-users` | 逗号分隔的用户名列表 |
 | `--attack-passwords` | 逗号分隔的密码列表 |
 | `--no-wireshark` | 关闭抓包辅助 |
+| `--no-admin-prompt` | 非管理员启动时不弹出管理员重启提示 |
 | `--wireshark-gui` | 强制用 Wireshark 打开抓包文件 |
 | `--no-wireshark-gui` | 关闭自动打开 Wireshark |
 | `--wireshark-interface` | 指定抓包接口 |
@@ -593,6 +597,22 @@ python saomiao.py --yes --attack 1 --attack-users root,admin --attack-passwords 
 完整参数以 `python saomiao.py --help` 为准。
 
 ## Wireshark 抓包辅助
+
+### 管理员权限弹窗
+
+Windows 下以普通权限启动，并且 `wireshark=True`、`admin_prompt=True` 时，脚本会在扫描前弹出原生 Windows 对话框：
+
+- **选择“是”**：通过 UAC 以管理员身份重新启动当前脚本，保留原命令行参数；当前普通权限进程退出。
+- **选择“否”**：继续以普通权限运行；扫描照常进行，Wireshark 抓包可能因 Npcap 权限不足而失败，失败原因会写入输出/攻击报告。
+- **关闭对话框或取消 UAC**：本次运行退出，不继续扫描。
+
+相关控制：
+
+- 非交互终端（管道、计划任务、无标准输入的 IDE 运行器）不会弹窗，而是打印警告后继续，避免阻塞自动化流程。
+- `--no-admin-prompt` 或 `CONFIG["admin_prompt"] = False` 关闭弹窗。
+- `--no-wireshark` 关闭抓包后不会出现管理员弹窗。
+- 已经是管理员时不会弹窗。
+- 弹窗文字只提示权限要求；脚本仍会在扫描前执行目标范围确认。
 
 ### 自动流程
 
@@ -662,6 +682,7 @@ tshark -r .\内网_Wireshark抓包_20261216_005700.pcapng -q -z conv,tcp
 - **本机联网不等于获得扫描范围或权限**：`auto` 只推算本机物理网卡广播域；扫描前需要在交互终端输入 `yes`，自动化执行需要显式 `--yes`。`confirm_scan` 只做提醒，真正的测试授权由你确认。
 - **手动网段有 on-link 门槛**：手动 `-s` 指定的 CIDR 只要没有完整落在本机二层广播域内，默认停止；`--allow-offlink` 只是允许跨三层尝试，ARP 仍然只适用于本机二层网络，跨三层响应受路由、防火墙和网络策略影响，结果可能只包含网关/代理 MAC。
 - **端口指纹按有限并发执行**：默认只对 `FP_PORTS` 连接 TCP 端口，主机并发 8、每主机端口并发 4；`--fp-host-workers`/`--fp-port-workers` 可以调整，网络敏感时建议降低。
+- **管理员弹窗行为**：普通权限启动且启用 Wireshark 时默认弹出 Windows 管理员重启提示；选择“否”会继续扫描但抓包可能失败。非交互终端跳过弹窗并打印警告；`--no-admin-prompt` 可关闭弹窗。
 - **源码依赖检查**：`import socket` 已包含并纳入回归测试；修改导入区后请运行单元测试。
 - **抓包和报告可能包含敏感数据**：HTTP Basic 凭据、FTP/Telnet 明文、业务报文、内网 IP/MAC 等都会进入 pcapng 或文本报告，提交代码或公开分享前先脱敏并删除输出文件。
 - **Windows 是主要目标平台**：Linux/macOS 只能作为实验性环境使用，`SendARP` 和部分抓包接口匹配逻辑面向 Windows。
