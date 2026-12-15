@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 扫描、攻击与抓包输出（可能包含内网信息和凭据）
+内网_*.xlsx
+内网_自动攻击报告_*.txt
+内网_Wireshark抓包_*.pcapng
+*.pcapng
+*.pcap
+*.xlsx
+*.xls
+_wire*
+tmp_*
+
+# OUI 数据库（体积较大，可用 --update-oui 重新下载）
+oui.csv
+oui.txt
+manuf
+manuf.txt
+nmap-mac-prefixes
+
+# 备份文件
+*.bak
+*.bak_*
+*.orig
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini

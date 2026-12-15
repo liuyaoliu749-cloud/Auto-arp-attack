@@ -1,0 +1,5 @@
+# SSH 密码验证与命令执行（未安装时自动回退到 nmap ssh-brute）
+paramiko>=3.4.0
+
+# 使用 -e nmap 扫描引擎时需要
+python-nmap>=0.7.1

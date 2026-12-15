@@ -1,0 +1,127 @@
+import base64
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import saomiao as s
+
+
+class TestMacHelpers(unittest.TestCase):
+    def test_normalize_mac_formats(self):
+        self.assertEqual(s.normalize_mac("aa-bb-cc-dd-ee-ff"), "AA:BB:CC:DD:EE:FF")
+        self.assertEqual(s.normalize_mac("aabb.ccdd.eeff"), "AA:BB:CC:DD:EE:FF")
+        self.assertEqual(s.normalize_mac("aabbccddeeff"), "AA:BB:CC:DD:EE:FF")
+
+    def test_normalize_mac_rejects_bad_values(self):
+        self.assertIsNone(s.normalize_mac("FF:FF:FF:FF:FF:FF"))
+        self.assertIsNone(s.normalize_mac("not-a-mac"))
+        self.assertIsNone(s.normalize_mac(""))
+
+    def test_mac_is_random(self):
+        self.assertTrue(s.mac_is_random("02:00:00:00:00:01"))
+        self.assertFalse(s.mac_is_random("00:11:22:33:44:55"))
+
+
+class TestAttackSelection(unittest.TestCase):
+    def test_parse_selection(self):
+        self.assertEqual(s.parse_attack_selection("1,3-5", 6), [1, 3, 4, 5])
+        self.assertEqual(s.parse_attack_selection("all", 3), [1, 2, 3])
+        self.assertEqual(s.parse_attack_selection("1 3", 3), [1, 3])
+        self.assertEqual(s.parse_attack_selection("5-3", 5), [3, 4, 5])
+        self.assertEqual(s.parse_attack_selection("0", 3), [])
+        self.assertEqual(s.parse_attack_selection("", 3), [])
+
+    def test_parse_selection_rejects_bad_values(self):
+        with self.assertRaises(ValueError):
+            s.parse_attack_selection("0-2", 3)
+        with self.assertRaises(ValueError):
+            s.parse_attack_selection("abc", 3)
+
+    def test_build_attack_targets(self):
+        rows = [
+            ["10.0.0.5", "品牌A", "设备A", "依据", "AA:BB:CC:DD:EE:01"],
+            ["10.0.0.6", "品牌B", "设备B", "依据", "AA:BB:CC:DD:EE:02"],
+        ]
+        ports = {"10.0.0.5": {22, 6379, 9999}, "10.0.0.6": {80}}
+        candidates = s.build_attack_targets(rows, ports, set())
+        self.assertEqual([c["ip"] for c in candidates], ["10.0.0.5", "10.0.0.6"])
+        self.assertEqual(candidates[0]["ports"], [22, 6379])
+        self.assertEqual(candidates[0]["risk"], "高")
+        self.assertEqual(candidates[1]["ports"], [80])
+        self.assertEqual(candidates[1]["risk"], "中")
+
+    def test_build_attack_targets_skips_all_port_hosts(self):
+        rows = [["10.0.0.5", "品牌", "设备", "依据", "AA:BB:CC:DD:EE:01"]]
+        candidates = s.build_attack_targets(rows, {"10.0.0.5": {22, 80}}, {"10.0.0.5"})
+        self.assertEqual(candidates, [])
+
+    def test_attack_maps_are_consistent(self):
+        self.assertEqual(set(s.ATTACK_PORTS), set(s.ATTACK_HANDLERS))
+        self.assertIn(6379, s.ATTACK_PORTS)
+        self.assertIn(5555, s.ATTACK_HANDLERS)
+
+
+class TestNmapParsing(unittest.TestCase):
+    def test_nmap_positive(self):
+        self.assertTrue(s._nmap_positive("| smb-vuln-ms17-010:\n|   VULNERABLE"))
+        self.assertFalse(s._nmap_positive("| smb-vuln-ms17-010:\n|   NOT VULNERABLE"))
+        self.assertTrue(s._nmap_positive("| ssh-brute:\n|   root:123456 - Valid credentials"))
+        self.assertTrue(s._nmap_positive("| http-default-accounts:\n|   admin:admin - Valid"))
+
+    def test_nmap_evidence(self):
+        out = (
+            "PORT     STATE SERVICE\n"
+            "445/tcp  open  microsoft-ds\n"
+            "| smb-vuln-ms17-010:\n"
+            "|   VULNERABLE\n"
+            "|_  State: VULNERABLE\n"
+        )
+        text = s._nmap_evidence(out)
+        self.assertIn("VULNERABLE", text)
+        self.assertNotIn("445/tcp", text)
+
+    def test_interface_short_name(self):
+        self.assertEqual(s._iface_short_name("Ethernet adapter 以太网"), "以太网")
+        self.assertEqual(s._iface_short_name("无线局域网适配器 WLAN"), "WLAN")
+        self.assertEqual(s._iface_short_name("Ethernet adapter Ethernet"), "Ethernet")
+
+    def test_format_evidence_row(self):
+        auth = base64.b64encode(b"admin:admin").decode("ascii")
+        row = {
+            "frame.number": "10", "ip.src": "192.168.1.2", "ip.dst": "192.168.1.10",
+            "_ws.col.Protocol": "HTTP", "http.authbasic": auth,
+        }
+        text = s._format_evidence_row(row)
+        self.assertIn("admin:admin", text)
+        self.assertIn("HTTP Basic", text)
+
+        ftp_row = {
+            "frame.number": "11", "ip.src": "192.168.1.2", "ip.dst": "192.168.1.10",
+            "_ws.col.Protocol": "FTP", "ftp.request.command": "PASS",
+            "ftp.request.arg": "secret-password",
+        }
+        self.assertIn("FTP PASS secret-password", s._format_evidence_row(ftp_row))
+
+
+class TestCli(unittest.TestCase):
+    def test_parse_args_attack_and_wireshark_flags(self):
+        cfg = s.parse_args(["--attack", "all", "--no-wireshark", "--no-wireshark-gui"])
+        self.assertEqual(cfg["attack_targets"], "all")
+        self.assertFalse(cfg["wireshark"])
+        self.assertFalse(cfg["wireshark_gui"])
+        self.assertEqual(cfg["engine"], s.CONFIG["engine"])
+        self.assertIn("", cfg["attack_passwords"])
+
+    def test_parse_args_defaults(self):
+        cfg = s.parse_args([])
+        self.assertTrue(cfg["wireshark"])
+        self.assertIsNone(cfg["wireshark_gui"])
+        self.assertEqual(cfg["wireshark_interface"], "")
+
+
+if __name__ == "__main__":
+    unittest.main()
